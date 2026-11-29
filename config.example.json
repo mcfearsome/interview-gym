@@ -1,0 +1,8 @@
+{
+  "minutes": 60,
+  "port": 4780,
+  "mic": "0",
+  "whisper_model": "~/path/to/ggml-base.en.bin",
+  "model": "",
+  "claude_args": []
+}

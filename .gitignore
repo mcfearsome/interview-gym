@@ -1,0 +1,7 @@
+work/
+runs/
+.keys/
+config.json
+__pycache__/
+.dual-graph/
+.claude/

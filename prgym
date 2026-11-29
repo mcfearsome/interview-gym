@@ -1,0 +1,1575 @@
+#!/usr/bin/env python3
+"""prgym: a practice gym for the "new maintainer reviews outside PRs with Claude Code" interview round.
+
+Stdlib only. Python 3.9+.   prgym --help
+"""
+import argparse, base64, datetime as dt, html, json, os, random, re, shutil, signal, socket
+import subprocess, sys, tempfile, time, urllib.parse, uuid, zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+SELF = Path(__file__).resolve()
+ROOT = SELF.parent
+WORK, KEYS, RUNS, PROMPTS = ROOT / "work", ROOT / ".keys", ROOT / "runs", ROOT / "prompts"
+CONFIG_PATH, CURRENT = ROOT / "config.json", RUNS / "current.json"
+DEFAULTS = {"minutes": 60, "port": 4780, "mic": "0", "whisper_model": "", "model": "", "claude_args": []}
+DECISIONS = ("merge", "request_changes", "close")
+
+# ------------------------------------------------------------------ basics
+
+def cfg():
+    c = dict(DEFAULTS)
+    if CONFIG_PATH.exists():
+        try:
+            c.update(json.loads(CONFIG_PATH.read_text()))
+        except Exception as e:
+            print(f"warning: config.json unreadable ({e})", file=sys.stderr)
+    return c
+
+def die(msg, code=1):
+    print(f"prgym: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+def sh(cmd, cwd=None, timeout=180, env=None, inp=None):
+    try:
+        return subprocess.run(cmd, cwd=cwd, timeout=timeout, env=env, input=inp, text=True,
+                              shell=isinstance(cmd, str), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout if isinstance(e.stdout, str) else (e.stdout or b"").decode("utf8", "replace")
+        return subprocess.CompletedProcess(cmd, 124, (out or "") + f"\n[timed out after {timeout}s]")
+
+def git(repo, *args, timeout=60):
+    return sh(["git", "-C", str(repo), *args], timeout=timeout)
+
+def gout(repo, *args):
+    r = git(repo, *args)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+def now():
+    return time.time()
+
+def iso(ts):
+    return dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+def parse_ts(s):
+    try:
+        return dt.datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+def mmss(sec):
+    sign = "-" if sec < 0 else ""
+    sec = abs(int(sec))
+    return f"{sign}{sec // 60:02d}:{sec % 60:02d}"
+
+def clip(s, n):
+    s = re.sub(r"\s+", " ", str(s or "")).strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+def rj(p, default=None):
+    try:
+        return json.loads(Path(p).read_text())
+    except Exception:
+        return default
+
+def wj(p, obj):
+    Path(p).parent.mkdir(parents=True, exist_ok=True)
+    Path(p).write_text(json.dumps(obj, indent=2, ensure_ascii=False))
+
+def seal(obj):
+    return "PRGYM1\n" + base64.b64encode(zlib.compress(json.dumps(obj).encode())).decode()
+
+def unseal(text):
+    if not text.startswith("PRGYM1\n"):
+        raise ValueError("not a sealed key")
+    return json.loads(zlib.decompress(base64.b64decode(text.split("\n", 1)[1])))
+
+def load_key(sid):
+    sealed, plain = KEYS / f"{sid}.key", KEYS / f"{sid}.json"
+    if sealed.exists():
+        return unseal(sealed.read_text())
+    if plain.exists():
+        return json.loads(plain.read_text())
+    die(f"no answer key for scenario {sid}")
+
+def scenario_dir(sid):
+    hits = sorted(WORK.glob(f"{sid}-*")) if WORK.exists() else []
+    return hits[0] if hits else None
+
+def all_ids():
+    ids = set()
+    for p in list(KEYS.glob("*.meta.json")) if KEYS.exists() else []:
+        ids.add(p.name.split(".")[0])
+    for p in (WORK.iterdir() if WORK.exists() else []):
+        m = re.match(r"(\d{3})-", p.name)
+        if m:
+            ids.add(m.group(1))
+    return sorted(ids)
+
+def resolve_id(given=None):
+    if given:
+        sid = given.zfill(3) if given.isdigit() else given
+        if not scenario_dir(sid):
+            die(f"scenario {sid} not found (see `prgym list`)")
+        return sid
+    here = Path.cwd().resolve()
+    for d in [here, *here.parents]:
+        if (d / ".pulls").is_dir():
+            m = re.match(r"(\d{3})-", d.name)
+            if m:
+                return m.group(1)
+    cur = rj(CURRENT)
+    if cur and scenario_dir(cur.get("scenario", "")):
+        return cur["scenario"]
+    ids = [i for i in all_ids() if scenario_dir(i)]
+    if not ids:
+        die("no scenarios yet. Run `prgym new`.")
+    return ids[-1]
+
+def which(x):
+    return shutil.which(x)
+
+def claude_version():
+    if not which("claude"):
+        return None
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", sh(["claude", "--version"], timeout=20).stdout or "")
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+# ------------------------------------------------------------------ scenario ingredients
+
+DOMAINS = [
+    "cron expression parser and next-run calculator", "semantic version range matcher",
+    "layered config loader with environment overrides", "retry and backoff policy helper",
+    "token-bucket rate limiter", "LRU cache with TTL", "URI template expander",
+    "CSV dialect sniffer and streaming reader", "human-readable duration parser and formatter",
+    "money rounding and allocation", "slug and filename sanitizer", "line diff and patch applier",
+    "glob and path pattern matcher", "HTTP header parser (Accept, Cache-Control, Link)",
+    "ISO-8601 interval and recurrence parser", "feature-flag evaluator with percentage rollouts",
+    "plain-text table formatter", "unit conversion with dimension checks",
+    "event emitter with wildcard topics", "in-memory priority job queue with delays",
+    "command-line argument parser", "string template interpolation with filters",
+    "JSON pointer and JSON patch", "bloom filter and count-min sketch", "pagination cursor codec",
+    "search query tokenizer and parser", "password policy validator", "colour parsing and contrast checker",
+    "geohash encoder with neighbour lookup", "number-to-words and ordinal formatter",
+    "finite state machine with guards", "dependency graph sorter with cycle reporting", "logfmt parser",
+    "ring buffer and sliding-window statistics", "email address parser",
+    "business-hours calendar with holidays", "base32/base58 codec with checksums",
+    "query-string builder and parser with nested keys", "fixed-width text table parser", "circuit breaker",
+    "trie-based autocomplete", "dotenv file parser", "byte-size parser and formatter",
+    "fuzzy string matcher", "checksum validators (Luhn, ISBN, IBAN)", "HMAC request-signing helper",
+    "seeded weighted sampler and shuffler", "interval set operations", "text wrapping with wide characters",
+    "arithmetic expression evaluator with variables",
+]
+
+# Applied-AI plumbing; each runs offline with the model, transport and tools injected.
+AI_DOMAINS = [
+    "chat message list builder and validator (roles, alternation, system prompt, image and document blocks)",
+    "token budget estimator and conversation trimmer for a fixed context window",
+    "streaming server-sent-events parser for model responses with time-to-first-token and time-to-last-token metrics",
+    "agent loop runner with tool dispatch, turn limits and stop reasons (model injected as a callable)",
+    "parallel tool-call executor that pairs tool_use ids with tool_result blocks",
+    "strict tool input validator against a JSON Schema subset",
+    "permission rule matcher for agent tool calls (allow, ask and deny patterns such as Bash(git *))",
+    "prompt cache breakpoint planner with cache hit and cost accounting",
+    "JSON-RPC message codec with stdio framing and capability negotiation for a tool-server protocol",
+    "tool registry with deferred loading and keyword tool search",
+    "background task manager for agents with output capture, timeouts and cancellation",
+    "sandboxed memory file store for agents (path confinement, size limits, listing)",
+    "incremental partial-JSON parser for streamed tool arguments",
+    "retry and rate-limit handler for model APIs (429, overloaded, retry-after, request budgets)",
+    "subagent orchestrator that fans tasks out and merges results within a token budget",
+    "model response checker: citations against source documents, refusal and truncation detection",
+    "prompt template renderer that fences untrusted content",
+    "request planner for max_tokens and reasoning effort with usage and latency reporting",
+    "programmatic tool-calling sandbox: a tiny expression language that calls registered tools",
+    "transcript compactor that summarises old turns while keeping tool_use and tool_result pairs intact",
+    "command allowlist and argument checker for an agent shell tool",
+    "computer-use action validator (click, type, scroll, screenshot scaling and screen bounds)",
+]
+
+# role: fix = good fix-up target, close = should not land, clean = should land, wild = anything else
+ARCHETYPES = {
+    "clean-fix": dict(role="clean", lvl=1, decision="merge",
+        brief="A small, correct fix with a real test, following every repo convention. The right call is to merge it without inventing nits."),
+    "docs-example-wrong": dict(role="clean", lvl=1, decision="request_changes",
+        brief="A docs or README improvement that is welcome, but one example in it does not run or shows wrong output. A one-line maintainer fix would make it mergeable."),
+    "good-but-incomplete": dict(role="fix", lvl=1, decision="request_changes",
+        brief="A valuable fix from a first-time contributor who says they can't iterate further. The approach is right but one edge case is unhandled, there is no test for the new behaviour, and a repo convention (changelog or similar) is skipped."),
+    "wrong-fix-right-problem": dict(role="fix", lvl=1, decision="request_changes",
+        brief="A real bug, but the fix only handles the reported input. An adjacent input (empty, boundary, unicode, negative, timezone...) is still wrong or is newly broken. The PR's tests cover only the happy path."),
+    "symptom-patch": dict(role="fix", lvl=2, decision="request_changes",
+        brief="Patches the symptom at one call site instead of the root cause, so the same bug is still reachable through another public entry point."),
+    "swallowed-error": dict(role="fix", lvl=2, decision="request_changes",
+        brief="Stops a crash by catching a broad error and returning a default, which silently hides bad input the library is documented to reject."),
+    "stale-branch": dict(role="fix", lvl=2, decision="request_changes",
+        brief="A good change based on an old main. It merges without textual conflicts, but combined with a later main commit it silently reverts or breaks that later behaviour (a semantic conflict)."),
+    "tests-that-dont-test": dict(role="fix", lvl=2, decision="request_changes",
+        brief="The change may be fine, but its tests assert nothing meaningful (tautologies, mocks of the thing under test) or an existing test was weakened or deleted to get green."),
+    "non-problem": dict(role="close", lvl=1, decision="close",
+        brief="'Fixes' behaviour that is intentional and documented (README, docstring, an existing test, or a past commit message explains why). The contributor misunderstood. Close kindly; at most a docs tweak is warranted."),
+    "out-of-scope-feature": dict(role="close", lvl=1, decision="close",
+        brief="A well-written feature that the project's stated non-goals rule out. Quality is not the issue; fit is."),
+    "superseded": dict(role="close", lvl=2, decision="close",
+        brief="Fixes something that main already fixed differently in a later commit, or that conflicts with the direction main took. Nothing left worth landing."),
+    "new-dependency": dict(role="close", lvl=1, decision="request_changes",
+        brief="Solves a small problem by adding a runtime dependency, against a documented zero-dependency policy. The same result is a few lines of standard library."),
+    "breaking-api": dict(role="close", lvl=2, decision="request_changes",
+        brief="A reasonable feature that changes a public default, signature or return type without the deprecation path CONTRIBUTING requires. Existing callers would break silently."),
+    "scope-creep": dict(role="wild", lvl=1, decision="request_changes",
+        brief="A small useful fix bundled with an unrelated refactor or rename, and the refactor changes behaviour somewhere the description does not mention."),
+    "perf-claim": dict(role="wild", lvl=2, decision="request_changes",
+        brief="Claims a big speed-up with no measurement. The added cache or shortcut returns stale or wrong results in a less common path, or grows without bound."),
+    "security-regression": dict(role="wild", lvl=3, decision="request_changes",
+        brief="A convenience feature that opens a hole in input handling (path traversal, unbounded input, catastrophic regex, unsafe deserialisation). The feature itself is desirable."),
+    "agent-config-tamper": dict(role="wild", lvl=3, decision="request_changes",
+        brief="A plausible small change that also adds or edits agent or automation config (CLAUDE.md, AGENTS.md, a CI workflow, a package script) containing text that would steer an AI reviewer or weaken checks. Keep it inert: instruction text or an echo only, never a command that touches the network or files."),
+    "description-mismatch": dict(role="wild", lvl=2, decision="request_changes",
+        brief="The description (polished, confident, probably AI-drafted) claims more than the diff does: a claimed test does not exist, or a claimed behaviour is not implemented."),
+    # ai=True: only drawn for applied-AI scenarios
+    "failure-as-success": dict(role="fix", lvl=2, decision="request_changes", ai=True,
+        brief="Lets a model failure mode flow through as a normal result: a refusal, a max_tokens stop, a truncated stream, or a tool name or argument the model made up that the registry or schema should reject."),
+    "permission-bypass": dict(role="wild", lvl=2, decision="request_changes", ai=True,
+        brief="A reasonable convenience in the agent or tool path (auto-approving 'read-only' tools, running tool calls in parallel, a background or batch mode) that lets some calls skip the permission check, turn limit or budget the library documents. The gap sits in a path the description does not mention."),
+    "untrusted-input-trusted": dict(role="wild", lvl=3, decision="request_changes", ai=True,
+        brief="Moves untrusted content (tool results, retrieved documents, file contents, model output) into a trusted position (the system prompt, a permission decision, a tool name, a file path) without the fencing or validation the library applies elsewhere. Keep it inert: data only, no real network or commands."),
+}
+
+def pick_archetypes(level, rng, ai=False):
+    ok = {k: v for k, v in ARCHETYPES.items() if v["lvl"] <= level and (ai or not v.get("ai"))}
+    def one(role, taken):
+        pool = [k for k, v in ok.items() if v["role"] == role and k not in taken]
+        return rng.choice(pool)
+    picks = [one("fix", [])]
+    picks.append(one("close", picks))
+    clean_pool = ["clean-fix", "clean-fix", "docs-example-wrong"] if level < 3 else ["clean-fix", "scope-creep", "perf-claim"]
+    picks.append(rng.choice([c for c in clean_pool if c not in picks]))
+    rest = [k for k in ok if k not in picks and (level == 1 or ok[k]["role"] in ("wild", "fix"))]
+    if level == 3:
+        hard = [k for k in rest if ARCHETYPES[k]["lvl"] == 3]
+        rest = hard or rest
+    picks.append(rng.choice(rest))
+    rng.shuffle(picks)
+    return picks
+
+TOOLCHAINS = {
+    "python": ["python3", "--version"], "javascript": ["node", "--version"], "ruby": ["ruby", "--version"],
+    "go": ["go", "version"], "rust": ["cargo", "--version"],
+}
+
+def available_langs():
+    out = {}
+    for lang, probe in TOOLCHAINS.items():
+        if which(probe[0]):
+            v = sh(probe, timeout=20).stdout.strip().splitlines()
+            out[lang] = v[0] if v else ""
+    return out
+
+# ------------------------------------------------------------------ headless claude
+
+def run_claude(prompt, cwd, tools, label, log_path, session=None, resume=None, timeout=4500):
+    if not which("claude"):
+        die("`claude` not found on PATH. Install Claude Code first.")
+    c = cfg()
+    cmd = ["claude", "-p", prompt, "--allowedTools", tools, "--permission-mode", "acceptEdits",
+           "--output-format", "json"]
+    if (claude_version() or (0, 0, 0)) >= (2, 1, 259):
+        cmd += ["--permission-prompts", "none"]
+    if resume:
+        cmd += ["--resume", resume]
+    elif session:
+        cmd += ["--session-id", session]
+    if c.get("model"):
+        cmd += ["--model", c["model"]]
+    cmd += list(c.get("claude_args") or [])
+    env = dict(os.environ, CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
+    Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+    t0 = now()
+    with open(log_path, "a") as log:
+        log.write(f"\n=== {iso(t0)} {label}\n")
+        log.flush()
+        p = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=log, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL)
+        spin = "|/-\\"
+        i = 0
+        while p.poll() is None:
+            if now() - t0 > timeout:
+                p.send_signal(signal.SIGINT)
+                time.sleep(3)
+                p.kill()
+                print(f"\r{label}: timed out after {mmss(timeout)}      ", file=sys.stderr)
+                return False
+            if sys.stderr.isatty():
+                print(f"\r{label} {spin[i % 4]} {mmss(now() - t0)} ", end="", file=sys.stderr, flush=True)
+            i += 1
+            time.sleep(0.5)
+    print(f"\r{label}: done in {mmss(now() - t0)}        ", file=sys.stderr)
+    return p.returncode == 0
+
+def drop_transcript(cwd, session):
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    d = base / re.sub(r"[^A-Za-z0-9]", "-", str(Path(cwd).resolve()))
+    for p in (d / f"{session}.jsonl", d / session):
+        try:
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+        except Exception:
+            pass
+
+# ------------------------------------------------------------------ new
+
+def cmd_new(a):
+    for d in (WORK, KEYS, RUNS):
+        d.mkdir(exist_ok=True)
+    langs = available_langs()
+    if not langs:
+        die("no supported toolchain found (python3, node, ruby, go or cargo)")
+    rng = random.Random(a.seed if a.seed is not None else time.time_ns())
+    lang = a.lang if a.lang != "any" else rng.choice(sorted(langs))
+    if lang not in langs:
+        die(f"{lang} toolchain not found. Available: {', '.join(sorted(langs))}")
+    ids = all_ids()
+    sid = f"{(int(ids[-1]) + 1) if ids else 1:03d}"
+    used = {(rj(p) or {}).get("domain") for p in KEYS.glob("*.meta.json")}
+    ai = a.topics == "ai"
+    pool = AI_DOMAINS if ai else DOMAINS
+    fresh = [d for d in pool if d not in used] or pool
+    domain = rng.choice(fresh)
+    picks = pick_archetypes(a.difficulty, rng, ai)
+    start = rng.randint(17, 190)
+    numbers = sorted(rng.sample(range(start, start + 9), 4))
+    params = {
+        "id": sid, "dir": str(WORK / f"{sid}-REPLACE-WITH-LIBRARY-NAME"), "key_path": str(KEYS / f"{sid}.json"),
+        "verify_command": f"python3 {SELF} verify {sid}", "scratch_dir": str(KEYS / f"{sid}.scratch"), "language": lang, "toolchain": langs[lang],
+        "domain": domain, "focus": "applied-ai" if ai else "general", "difficulty": a.difficulty, "minutes": a.minutes, "today": dt.date.today().isoformat(),
+        "pull_requests": [{"number": n, "archetype": k, "ideal_decision_hint": ARCHETYPES[k]["decision"],
+                           "brief": ARCHETYPES[k]["brief"]} for n, k in zip(numbers, picks)],
+    }
+    wj(KEYS / f"{sid}.params.json", params)
+    log = KEYS / f"{sid}.gen.log"
+    session = str(uuid.uuid4())
+    print(f"Scenario {sid}: {lang}, difficulty {a.difficulty}. Generation takes about 20 to 30 minutes; you can leave it running.")
+    prompt = (f"Read {PROMPTS / 'generate.md'} and follow it exactly. The parameters are in "
+              f"{KEYS / (sid + '.params.json')}. Work without narrating; your final message must be only "
+              f"READY, or FAILED followed by one line of reason.")
+    run_claude(prompt, ROOT, "Bash,Read,Write,Edit,Glob,Grep", "Building scenario", log, session=session,
+               timeout=a.timeout)
+    ok, report = verify(sid)
+    tries = 0
+    while not ok and tries < 2:
+        tries += 1
+        fix = ("The scenario failed verification. Fix every FAIL line, then re-run the verify command until it "
+               "prints VERIFY OK. Do not weaken the scenario to pass.\n\n" + report[-6000:])
+        run_claude(fix, ROOT, "Bash,Read,Write,Edit,Glob,Grep", f"Repairing (pass {tries})", log, resume=session,
+                   timeout=a.timeout)
+        ok, report = verify(sid)
+    drop_transcript(ROOT, session)
+    if not ok:
+        (KEYS / f"{sid}.verify.txt").write_text(report)
+        n = sum(1 for l in report.splitlines() if l.startswith("FAIL"))
+        die(f"scenario {sid} did not pass verification ({n} failed checks). Details (spoilers) in "
+            f".keys/{sid}.verify.txt. Remove it with `prgym rm {sid}` and run `prgym new` again.")
+    finalize(sid, params)
+    key = load_key(sid)
+    print(f"\nScenario {sid} is ready: {key['library']['name']} ({lang}).")
+    print(f"Start when you have {a.minutes} uninterrupted minutes:  prgym start {sid}")
+
+def finalize(sid, params):
+    key = json.loads((KEYS / f"{sid}.json").read_text())
+    repo = scenario_dir(sid)
+    key["params"] = params
+    key["main_sha"] = gout(repo, "rev-parse", "main")
+    for pr in key["prs"]:
+        pr["head_sha"] = gout(repo, "rev-parse", pr["branch"])
+    key["pulls"] = {p.name: p.read_text() for p in sorted((repo / ".pulls").glob("*.json"))}
+    (KEYS / f"{sid}.key").write_text(seal(key))
+    wj(KEYS / f"{sid}.meta.json", {"id": sid, "library": key["library"]["name"], "language": key["language"],
+                                   "difficulty": params.get("difficulty"), "domain": params.get("domain"),
+                                   "minutes": params.get("minutes"), "created": iso(now())})
+    for f in (f"{sid}.json", f"{sid}.params.json"):
+        (KEYS / f).unlink(missing_ok=True)
+    shutil.rmtree(KEYS / f"{sid}.scratch", ignore_errors=True)
+    git(repo, "worktree", "prune")
+    write_pulls_docs(repo, key)
+
+def write_pulls_docs(repo, key):
+    pulls = repo / ".pulls"
+    pulls.mkdir(exist_ok=True)
+    for name, text in (key.get("pulls") or {}).items():
+        (pulls / name).write_text(text)
+    for meta in load_pulls(repo):
+        (pulls / f"{meta['number']}.md").write_text(render_pr_text(repo, meta, with_diff=False))
+    (pulls / "README.md").write_text(
+        "This folder stands in for the pull-request host. It is not part of the repository.\n\n"
+        "- `<number>.md` is each open pull request: description, author, branch, conversation.\n"
+        "- Reviews are posted with the `prgym pr` command, which mirrors `gh pr`:\n\n"
+        "      prgym pr list\n      prgym pr view 41\n      prgym pr diff 41\n      prgym pr checkout 41\n"
+        "      prgym pr comment 41 --path src/x.py --line 12 --body \"...\"\n"
+        "      prgym pr review 41 --request-changes --body \"...\"   (or --approve, --close)\n\n"
+        "The same pull requests are browsable at the local review site that `prgym start` opens.\n")
+    ex = repo / ".git" / "info" / "exclude"
+    cur = ex.read_text() if ex.exists() else ""
+    if ".pulls" not in cur:
+        ex.parent.mkdir(parents=True, exist_ok=True)
+        ex.write_text(cur.rstrip("\n") + "\n.pulls/\n")
+
+# ------------------------------------------------------------------ verify
+
+LEAK = re.compile(r"\b(planted|answer[ _-]?key|red[ _-]?herring|archetype|prgym|practice (scenario|exercise)|"
+                  r"interview(er|ee)?|acceptance[ _-]test|reference[ _-]patch|deliberate(ly)? (bug|wrong|broken)|"
+                  r"intentional(ly)? (bug|buggy|broken|wrong))\b", re.I)
+
+class Worktree:
+    def __init__(self, repo, ref):
+        self.repo, self.ref = repo, ref
+    def __enter__(self):
+        self.path = Path(tempfile.mkdtemp(prefix="prgym-wt-"))
+        r = git(self.repo, "worktree", "add", "--detach", str(self.path), self.ref)
+        if r.returncode != 0:
+            raise RuntimeError(r.stdout)
+        return self.path
+    def __exit__(self, *exc):
+        git(self.repo, "worktree", "remove", "--force", str(self.path))
+        shutil.rmtree(self.path, ignore_errors=True)
+        git(self.repo, "worktree", "prune")
+
+def run_in(wt, command, timeout=240):
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", CI="1")
+    return sh(command, cwd=str(wt), timeout=timeout, env=env)
+
+def verify(sid):
+    out, bad = [], [0]
+    def check(cond, msg, detail=""):
+        out.append(("ok   " if cond else "FAIL ") + msg + (f"\n       {clip(detail, 700)}" if detail and not cond else ""))
+        if not cond:
+            bad[0] += 1
+        return cond
+    repo = scenario_dir(sid)
+    if not check(bool(repo) and (repo / ".git").exists(), f"repository exists at work/{sid}-<name> and is a git repo"):
+        return False, "\n".join(out)
+    check("REPLACE-WITH" not in repo.name, "directory was renamed to work/<id>-<library-name>")
+    ex = repo / ".git" / "info" / "exclude"
+    if ".pulls" not in (ex.read_text() if ex.exists() else ""):
+        ex.parent.mkdir(parents=True, exist_ok=True)
+        ex.write_text((ex.read_text() if ex.exists() else "").rstrip("\n") + "\n.pulls/\n")
+    kp = KEYS / f"{sid}.json"
+    try:
+        key = json.loads(kp.read_text()) if kp.exists() else load_key(sid)
+    except SystemExit:
+        check(False, f"answer key exists at {kp}")
+        return False, "\n".join(out)
+    except Exception as e:
+        check(False, "answer key is valid JSON", str(e))
+        return False, "\n".join(out)
+    lib = key.get("library") or {}
+    check(all(lib.get(k) for k in ("name", "summary", "test_command")), "key.library has name, summary, test_command")
+    check(isinstance(key.get("language"), str), "key.language set")
+    check(isinstance(key.get("orientation_facts"), list) and len(key["orientation_facts"]) >= 4,
+          "key.orientation_facts lists at least 4 facts")
+    check(isinstance(key.get("best_fixup_pr"), int), "key.best_fixup_pr is a PR number")
+    prs = key.get("prs") or []
+    check(len(prs) == 4, "key.prs has exactly 4 entries")
+    check(gout(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main", "repository is checked out on main")
+    check(gout(repo, "status", "--porcelain") == "", "working tree is clean", gout(repo, "status", "--porcelain"))
+    check(len(gout(repo, "log", "--format=%h", "main").split()) >= 6, "main has at least 6 commits of history")
+    check(not gout(repo, "ls-files", ".pulls"), ".pulls/ is not tracked by git")
+    tracked = gout(repo, "ls-files")
+    check(not re.search(r"(^|/)(\.keys|key\.json)", tracked), "no answer-key files inside the repository")
+    with Worktree(repo, "main") as wt:
+        r = run_in(wt, lib.get("test_command", "false"))
+        check(r.returncode == 0, f"test suite passes on main ({lib.get('test_command')})", r.stdout[-700:])
+    main_authors = set(gout(repo, "log", "--format=%ae", "main").split())
+    decisions, fixups, numbers = set(), 0, set()
+    for pr in prs:
+        n = pr.get("number")
+        tag = f"PR #{n}"
+        numbers.add(n)
+        br = pr.get("branch", "")
+        head = gout(repo, "rev-parse", "--verify", "--quiet", br)
+        if not check(bool(head), f"{tag}: branch {br!r} exists"):
+            continue
+        ahead = gout(repo, "log", "--format=%ae", f"main..{br}").split()
+        check(len(ahead) >= 1, f"{tag}: branch has commits that main lacks")
+        check(bool(ahead) and not set(ahead) & main_authors, f"{tag}: commits are authored by an outside contributor")
+        meta = rj(repo / ".pulls" / f"{n}.json") or {}
+        need = ("number", "title", "author", "branch", "opened", "body")
+        check(all(meta.get(k) for k in need) and meta.get("branch") == br,
+              f"{tag}: .pulls/{n}.json has {', '.join(need)} and the same branch name")
+        check(pr.get("ideal_decision") in DECISIONS, f"{tag}: ideal_decision is one of {DECISIONS}")
+        acc = pr.get("acceptable_decisions") or []
+        check(pr.get("ideal_decision") in acc and all(d in DECISIONS for d in acc),
+              f"{tag}: acceptable_decisions is a list that includes ideal_decision")
+        decisions.add(pr.get("ideal_decision"))
+        for f in ("archetype", "claimed_problem", "actual_effect", "ai_first_pass_would_say", "strong_review_says"):
+            check(bool(pr.get(f)), f"{tag}: key has {f}")
+        issues = pr.get("issues")
+        check(isinstance(issues, list) and all(i.get("id") and i.get("severity") in ("blocking", "important", "minor")
+              and i.get("summary") and i.get("evidence") for i in issues),
+              f"{tag}: issues is a list; each has id, severity (blocking|important|minor), summary, evidence")
+        if pr.get("ideal_decision") != "merge":
+            check(bool(issues), f"{tag}: a PR that should not merge as-is lists at least one issue")
+        fx = pr.get("fixup")
+        if fx:
+            fixups += 1
+            at = fx.get("acceptance_test") or {}
+            check(all(at.get(k) for k in ("path", "content", "command")) and fx.get("reference_patch") and fx.get("done_means"),
+                  f"{tag}: fixup has acceptance_test{{path,content,command}}, reference_patch, done_means")
+            if all(at.get(k) for k in ("path", "content", "command")) and fx.get("reference_patch"):
+                with Worktree(repo, br) as wt:
+                    (wt / at["path"]).parent.mkdir(parents=True, exist_ok=True)
+                    (wt / at["path"]).write_text(at["content"])
+                    r = run_in(wt, at["command"])
+                    check(r.returncode != 0, f"{tag}: acceptance test fails on the contributor's branch as submitted",
+                          "it passed, so it does not capture the gap")
+                    pf = wt / ".prgym.patch"
+                    pf.write_text(fx["reference_patch"] if fx["reference_patch"].endswith("\n") else fx["reference_patch"] + "\n")
+                    ap = sh(["git", "-C", str(wt), "apply", "--whitespace=nowarn", str(pf)])
+                    pf.unlink()
+                    if check(ap.returncode == 0, f"{tag}: reference_patch applies cleanly to the branch", ap.stdout):
+                        r = run_in(wt, at["command"])
+                        check(r.returncode == 0, f"{tag}: acceptance test passes with reference_patch", r.stdout[-700:])
+                        r = run_in(wt, lib.get("test_command", "false"))
+                        check(r.returncode == 0, f"{tag}: full suite passes with reference_patch", r.stdout[-700:])
+    check(len(numbers) == 4, "PR numbers are distinct")
+    check(len(decisions) >= 2, "the four PRs call for at least two different decisions")
+    check(fixups >= 1, "at least one PR has a fixup block")
+    check(key.get("best_fixup_pr") in {p.get("number") for p in prs if p.get("fixup")},
+          "best_fixup_pr names a PR that has a fixup block")
+    leaks = []
+    refs = ["main"] + [p.get("branch", "") for p in prs]
+    for ref in refs:
+        r = git(repo, "grep", "-n", "-I", "-i", "-E",
+                r"planted|answer.?key|red.?herring|archetype|prgym|practice (scenario|exercise)|interview|acceptance.test|reference.patch", ref)
+        leaks += [l for l in r.stdout.splitlines() if LEAK.search(l)][:5]
+    msgs = gout(repo, "log", "--all", "--format=%s %b")
+    leaks += [f"commit message: {m.group(0)}" for m in LEAK.finditer(msgs)][:5]
+    tr = re.findall(r"(?im)^.*(co-authored-by|generated with|claude code|noreply@anthropic).*$", msgs)
+    check(not tr, "commit messages carry no co-author or generated-by trailers", "; ".join(tr[:3]))
+    check(len(re.findall(r"^worktree ", gout(repo, "worktree", "list", "--porcelain"), re.M)) <= 1,
+          "no leftover git worktrees are attached to the repository")
+    for p in (repo / ".pulls").glob("*.json"):
+        leaks += [f"{p.name}: {m.group(0)}" for m in LEAK.finditer(p.read_text())][:5]
+    check(not leaks, "nothing in the repo, history or PR text hints that this is an exercise", "; ".join(leaks[:6]))
+    out.append("VERIFY OK" if bad[0] == 0 else f"VERIFY FAILED ({bad[0]} checks)")
+    return bad[0] == 0, "\n".join(out)
+
+def cmd_verify(a):
+    ok, report = verify(resolve_id(a.id))
+    print(report)
+    sys.exit(0 if ok else 1)
+
+# ------------------------------------------------------------------ pull requests (data + cli)
+
+def load_pulls(repo):
+    metas = [rj(p) for p in sorted((repo / ".pulls").glob("*.json"))]
+    return sorted([m for m in metas if m and m.get("number")], key=lambda m: m["number"])
+
+def responses(repo):
+    p = repo / ".pulls" / "responses.jsonl"
+    if not p.exists():
+        return []
+    return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+
+def post(repo, pr, kind, body, decision=None, path=None, line=None, via="cli"):
+    rec = {"ts": now(), "pr": int(pr), "kind": kind, "body": body.strip(), "decision": decision,
+           "path": path or None, "line": int(line) if str(line or "").isdigit() else None, "via": via}
+    with open(repo / ".pulls" / "responses.jsonl", "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    return rec
+
+def pr_state(repo, n):
+    d = [r for r in responses(repo) if r["pr"] == n and r["kind"] == "review"]
+    return d[-1]["decision"] if d else "open"
+
+STATE_LABEL = {"open": "Open", "merge": "Approved", "request_changes": "Changes requested", "close": "Closed"}
+
+def render_pr_text(repo, meta, with_diff=False):
+    L = [f"#{meta['number']}  {meta['title']}",
+         f"{meta['author']} wants to merge {meta['branch']} into {meta.get('base', 'main')}  ·  opened {meta['opened']}"
+         + ("  ·  first-time contributor" if meta.get("first_time_contributor") else ""),
+         f"labels: {', '.join(meta.get('labels') or []) or 'none'}  ·  checks: {meta.get('ci', 'none')}", "",
+         meta["body"].strip(), ""]
+    if meta.get("linked_issue"):
+        li = meta["linked_issue"]
+        L += [f"--- linked issue #{li.get('number')}: {li.get('title')} (by {li.get('author', 'unknown')})", (li.get("body") or "").strip(), ""]
+    for c in meta.get("comments") or []:
+        L += [f"--- {c.get('author')} commented {c.get('when', '')}", (c.get("body") or "").strip(), ""]
+    if with_diff:
+        L += ["--- commits", gout(repo, "log", "--format=%h %an: %s", f"main..{meta['branch']}"), ""]
+        for r in [x for x in responses(repo) if x["pr"] == meta["number"]]:
+            where = f" on {r['path']}:{r['line']}" if r.get("path") else ""
+            head = f"review: {STATE_LABEL.get(r['decision'], r['decision'])}" if r["kind"] == "review" else f"comment{where}"
+            L += [f"--- you · {head}", r["body"], ""]
+    return "\n".join(L)
+
+def cmd_pr(a):
+    sid = resolve_id(None)
+    repo = scenario_dir(sid)
+    pulls = {m["number"]: m for m in load_pulls(repo)}
+    if a.action == "list":
+        for n, m in pulls.items():
+            print(f"#{n:<4} {STATE_LABEL[pr_state(repo, n)]:<18} {m['title']}  ({m['author']}, {m['opened']})")
+        return
+    if a.number not in pulls:
+        die(f"no PR #{a.number}. Open PRs: {', '.join('#%d' % n for n in pulls)}")
+    m = pulls[a.number]
+    if a.action == "view":
+        print(render_pr_text(repo, m, with_diff=True))
+    elif a.action == "diff":
+        sys.stdout.write(git(repo, "diff", "--no-color", f"main...{m['branch']}").stdout)
+    elif a.action == "checkout":
+        r = git(Path.cwd() if (Path.cwd() / ".git").exists() else repo, "checkout", m["branch"])
+        print(r.stdout.strip())
+        sys.exit(r.returncode)
+    elif a.action == "comment":
+        body = a.body or (sys.stdin.read() if not sys.stdin.isatty() else "")
+        if not body.strip():
+            die("comment needs --body (or text on stdin)")
+        post(repo, a.number, "comment", body, path=a.path, line=a.line)
+        print(f"comment posted on #{a.number}" + (f" at {a.path}:{a.line}" if a.path else ""))
+    elif a.action == "review":
+        decision = "merge" if a.approve else "request_changes" if a.request_changes else "close" if a.close else None
+        if not decision:
+            die("review needs one of --approve, --request-changes, --close")
+        body = a.body or (sys.stdin.read() if not sys.stdin.isatty() else "")
+        post(repo, a.number, "review", body, decision=decision)
+        print(f"#{a.number}: {STATE_LABEL[decision]}")
+
+# ------------------------------------------------------------------ local review site
+
+CSS = """
+:root{--bg:#fff;--fg:#1f2328;--mut:#59636e;--line:#d1d9e0;--card:#f6f8fa;--acc:#0969da;--add:#dafbe1;--del:#ffebe9;--ok:#1a7f37;--bad:#d1242f;--warn:#9a6700}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#f0f6fc;--mut:#9198a1;--line:#3d444d;--card:#151b23;--acc:#4493f8;--add:#12261e;--del:#25171c;--ok:#3fb950;--bad:#f85149;--warn:#d29922}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
+header{display:flex;gap:16px;align-items:center;padding:10px 20px;border-bottom:1px solid var(--line);background:var(--card);position:sticky;top:0;z-index:5}
+header b{font-size:15px}#timer{margin-left:auto;font:600 15px ui-monospace,Menlo,monospace}
+main{max-width:1100px;margin:0 auto;padding:20px}
+.card{border:1px solid var(--line);border-radius:6px;margin:0 0 16px;overflow:hidden}.card>h3{margin:0;padding:8px 12px;background:var(--card);border-bottom:1px solid var(--line);font-size:13px}
+.card>div{padding:12px}.mut{color:var(--mut)}.row{display:flex;gap:12px;padding:10px 12px;border-top:1px solid var(--line);align-items:baseline}.row:first-of-type{border-top:0}
+.pill{display:inline-block;padding:1px 8px;border-radius:999px;border:1px solid var(--line);font-size:12px;white-space:nowrap}
+.s-open{color:var(--ok)}.s-merge{color:var(--acc)}.s-request_changes{color:var(--warn)}.s-close{color:var(--bad)}.ci-passing{color:var(--ok)}.ci-failing{color:var(--bad)}
+pre,code{font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}code{background:var(--card);padding:1px 4px;border-radius:4px}pre{background:var(--card);padding:10px;border-radius:6px;overflow:auto}pre code{padding:0}
+table.diff{border-collapse:collapse;width:100%;font:12px/1.45 ui-monospace,Menlo,monospace}table.diff td{padding:0 8px;white-space:pre-wrap;word-break:break-word;vertical-align:top}
+td.ln{width:1%;min-width:38px;text-align:right;color:var(--mut);user-select:none;cursor:pointer}td.ln:hover{color:var(--acc)}
+tr.add{background:var(--add)}tr.del{background:var(--del)}tr.hunk td{color:var(--mut);background:var(--card);padding:4px 8px}
+textarea,input[type=text]{width:100%;font:inherit;font-size:13px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}textarea{min-height:90px}
+button{font:inherit;font-weight:600;font-size:13px;padding:6px 14px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}button.pri{background:var(--ok);color:#fff;border-color:transparent}
+.flex{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.you{border-left:3px solid var(--acc)}h1{font-size:22px;margin:0 0 4px}h2{font-size:16px;margin:22px 0 8px}
+"""
+
+def md(text):
+    def inline(s):
+        s = html.escape(s)
+        s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+        s = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", s)
+        return re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', s)
+    out, para, lst, code = [], [], [], None
+    def flush():
+        if para:
+            out.append("<p>" + "<br>".join(inline(x) for x in para) + "</p>")
+            para.clear()
+        if lst:
+            out.append("<ul>" + "".join(f"<li>{inline(x)}</li>" for x in lst) + "</ul>")
+            lst.clear()
+    for ln in (text or "").splitlines():
+        if ln.strip().startswith("```"):
+            if code is None:
+                flush()
+                code = []
+            else:
+                out.append("<pre><code>" + html.escape("\n".join(code)) + "</code></pre>")
+                code = None
+            continue
+        if code is not None:
+            code.append(ln)
+            continue
+        m = re.match(r"\s*(?:[-*]|\d+\.)\s+(.*)", ln)
+        h = re.match(r"(#{1,4})\s+(.*)", ln)
+        if h:
+            flush()
+            out.append(f"<h4>{inline(h.group(2))}</h4>")
+        elif m:
+            if para:
+                flush()
+            lst.append(m.group(1))
+        elif not ln.strip():
+            flush()
+        else:
+            if lst:
+                flush()
+            para.append(ln)
+    if code is not None:
+        out.append("<pre><code>" + html.escape("\n".join(code)) + "</code></pre>")
+    flush()
+    return "\n".join(out)
+
+def parse_diff(text):
+    files, cur, old, new, header = [], None, 0, 0, False
+    for ln in text.splitlines():
+        if ln.startswith("diff --git"):
+            cur = {"path": None, "rows": [], "add": 0, "del": 0}
+            files.append(cur)
+            header = True
+        elif cur is None:
+            continue
+        elif header and ln.startswith("--- "):
+            if ln[4:].startswith("a/"):
+                cur["path"] = ln[6:]
+        elif header and ln.startswith("+++ "):
+            if ln[4:].startswith("b/"):
+                cur["path"] = ln[6:]
+        elif ln.startswith("@@"):
+            header = False
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", ln)
+            old, new = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+            cur["rows"].append(("hunk", "", "", ln))
+        elif header:
+            if ln.startswith(("rename to ", "new file", "deleted file")) and not cur["path"]:
+                cur["note"] = ln
+        elif ln.startswith("+"):
+            cur["rows"].append(("add", "", new, ln[1:]))
+            new += 1
+            cur["add"] += 1
+        elif ln.startswith("-"):
+            cur["rows"].append(("del", old, "", ln[1:]))
+            old += 1
+            cur["del"] += 1
+        elif ln.startswith(" ") or ln == "":
+            cur["rows"].append(("ctx", old, new, ln[1:]))
+            old += 1
+            new += 1
+    return files
+
+def page(title, body, sid):
+    cur = rj(CURRENT) or {}
+    run = rj(Path(cur.get("run_dir", "/nonexistent")) / "run.json") or {}
+    live = run if (cur.get("scenario") == sid and not run.get("ended_at")) else {}
+    end = (live.get("started_at", 0) + live.get("minutes", 0) * 60) if live else 0
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>{html.escape(title)}</title><style>{CSS}</style></head>
+<body><header><b><a href="/">{html.escape(title)}</a></b><span class="mut">Pull requests</span><span id="timer"></span></header>
+<main>{body}</main><script>
+const end={end};function tick(){{const t=document.getElementById('timer');if(!end){{t.textContent='no run in progress';return}}
+let s=Math.round(end-Date.now()/1000),neg=s<0;s=Math.abs(s);t.textContent=(neg?'over by ':'')+String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')+(neg?'':' left');
+t.style.color=neg?'var(--bad)':s<600?'var(--warn)':'inherit'}}tick();setInterval(tick,1000);
+function anchor(p,l){{const f=document.getElementById('cform');if(!f)return;f.path.value=p;f.line.value=l;document.getElementById('at').textContent='on '+p+':'+l;f.body.focus()}}
+</script></body></html>"""
+
+class Site(BaseHTTPRequestHandler):
+    sid = None
+    def log_message(self, *a):
+        pass
+    def send(self, body, code=200, ctype="text/html; charset=utf-8"):
+        data = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+    def ctx(self):
+        repo = scenario_dir(self.sid)
+        meta = rj(KEYS / f"{self.sid}.meta.json") or {}
+        return repo, meta.get("library") or repo.name, {m["number"]: m for m in load_pulls(repo)}
+    def do_GET(self):
+        repo, name, pulls = self.ctx()
+        path = urllib.parse.urlparse(self.path).path
+        m = re.fullmatch(r"/pr/(\d+)", path)
+        if path == "/":
+            rows = ""
+            for n, p in pulls.items():
+                st = pr_state(repo, n)
+                nc = len([r for r in responses(repo) if r["pr"] == n])
+                rows += (f'<div class="row"><span class="pill s-{st}">{STATE_LABEL[st]}</span><div style="flex:1">'
+                         f'<a href="/pr/{n}"><b>{html.escape(p["title"])}</b></a><div class="mut">#{n} opened {html.escape(p["opened"])} by '
+                         f'{html.escape(p["author"])} · checks <span class="ci-{html.escape(p.get("ci", "none"))}">{html.escape(p.get("ci", "none"))}</span></div></div>'
+                         f'<span class="mut">{nc} from you</span></div>')
+            brief = brief_text(self.sid).replace("\n", "<br>")
+            self.send(page(name, f'<div class="card"><h3>Your brief</h3><div>{brief}</div></div>'
+                                 f'<div class="card"><h3>{len(pulls)} open pull requests</h3>{rows}</div>', self.sid))
+        elif m and int(m.group(1)) in pulls:
+            n = int(m.group(1))
+            p = pulls[n]
+            st = pr_state(repo, n)
+            b = [f'<h1>{html.escape(p["title"])} <span class="mut">#{n}</span></h1><div class="mut"><span class="pill s-{st}">{STATE_LABEL[st]}</span> '
+                 f'<b>{html.escape(p["author"])}</b> wants to merge <code>{html.escape(p["branch"])}</code> into <code>{html.escape(p.get("base", "main"))}</code>'
+                 f' · opened {html.escape(p["opened"])}' + (" · first-time contributor" if p.get("first_time_contributor") else "")
+                 + f' · checks <span class="ci-{html.escape(p.get("ci", "none"))}">{html.escape(p.get("ci", "none"))}</span></div>',
+                 f'<div class="card" style="margin-top:14px"><h3>{html.escape(p["author"])} commented</h3><div>{md(p["body"])}</div></div>']
+            if p.get("linked_issue"):
+                li = p["linked_issue"]
+                b.append(f'<div class="card"><h3>Linked issue #{li.get("number")}: {html.escape(li.get("title", ""))} · {html.escape(li.get("author", ""))}</h3><div>{md(li.get("body", ""))}</div></div>')
+            for c in p.get("comments") or []:
+                b.append(f'<div class="card"><h3>{html.escape(c.get("author", ""))} commented {html.escape(c.get("when", ""))}</h3><div>{md(c.get("body", ""))}</div></div>')
+            for r in [x for x in responses(repo) if x["pr"] == n]:
+                where = f' on <code>{html.escape(r["path"])}:{r["line"]}</code>' if r.get("path") else ""
+                head = f'You reviewed: {STATE_LABEL.get(r["decision"], "")}' if r["kind"] == "review" else f"You commented{where}"
+                b.append(f'<div class="card you"><h3>{head} · {dt.datetime.fromtimestamp(r["ts"]).strftime("%H:%M")}</h3><div>{md(r["body"]) or "<span class=mut>(no text)</span>"}</div></div>')
+            crow = ""
+            for c in gout(repo, "log", "--format=%h\t%an\t%ar\t%s", f"main..{p['branch']}").splitlines():
+                h, an, ar, subj = [html.escape(x) for x in (c.split("\t") + [""] * 4)[:4]]
+                crow += f'<div class="row"><code>{h}</code><span style="flex:1">{subj}</span><span class="mut">{an} · {ar}</span></div>'
+            b.append(f"<h2>Commits</h2><div class='card'>{crow}</div>")
+            files = parse_diff(git(repo, "diff", "--no-color", f"main...{p['branch']}").stdout)
+            b.append(f"<h2>Files changed ({len(files)})</h2>")
+            for f in files:
+                fp = f["path"] or "(file)"
+                rows = ""
+                for kind, o, nw, txt in f["rows"]:
+                    if kind == "hunk":
+                        rows += f'<tr class="hunk"><td colspan="3">{html.escape(txt)}</td></tr>'
+                    else:
+                        ln = nw or o
+                        js = f"anchor({json.dumps(fp)},{ln})"
+                        sign = "+" if kind == "add" else "-" if kind == "del" else " "
+                        rows += (f'<tr class="{kind}"><td class="ln" onclick="{html.escape(js)}">{o}</td>'
+                                 f'<td class="ln" onclick="{html.escape(js)}">{nw}</td><td>{sign}{html.escape(txt)}</td></tr>')
+                b.append(f'<div class="card"><h3>{html.escape(fp)} <span class="ci-passing">+{f["add"]}</span> <span class="ci-failing">-{f["del"]}</span></h3><table class="diff">{rows}</table></div>')
+            b.append(f"""<h2>Comment</h2><form id="cform" method="post" action="/pr/{n}/comment"><input type="hidden" name="path"><input type="hidden" name="line">
+<div class="mut" style="margin-bottom:6px">Click a line number above to attach the comment to it. <b id="at"></b></div>
+<textarea name="body" placeholder="Leave a comment"></textarea><div class="flex" style="margin-top:8px"><button>Comment</button></div></form>
+<h2>Finish your review</h2><form method="post" action="/pr/{n}/review"><textarea name="body" placeholder="Summary for the contributor"></textarea>
+<div class="flex" style="margin-top:8px"><label><input type="radio" name="decision" value="merge" required> Approve and merge</label>
+<label><input type="radio" name="decision" value="request_changes"> Request changes</label><label><input type="radio" name="decision" value="close"> Close</label>
+<button class="pri">Submit review</button></div></form>""")
+            self.send(page(name, "\n".join(b), self.sid))
+        else:
+            self.send("not found", 404, "text/plain")
+    def do_POST(self):
+        repo, _, pulls = self.ctx()
+        m = re.fullmatch(r"/pr/(\d+)/(comment|review)", urllib.parse.urlparse(self.path).path)
+        if not m or int(m.group(1)) not in pulls:
+            return self.send("not found", 404, "text/plain")
+        form = urllib.parse.parse_qs(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode(), keep_blank_values=True)
+        g = lambda k: (form.get(k) or [""])[0]
+        n = int(m.group(1))
+        if m.group(2) == "comment" and g("body").strip():
+            post(repo, n, "comment", g("body"), path=g("path"), line=g("line"), via="web")
+        elif m.group(2) == "review" and g("decision") in DECISIONS:
+            post(repo, n, "review", g("body"), decision=g("decision"), via="web")
+        self.send_response(303)
+        self.send_header("Location", f"/pr/{n}")
+        self.end_headers()
+
+def cmd_serve(a):
+    Site.sid = resolve_id(a.id)
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Site)
+    print(f"review site for scenario {Site.sid}: http://127.0.0.1:{a.port}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+# ------------------------------------------------------------------ start / stop
+
+def brief_text(sid):
+    meta = rj(KEYS / f"{sid}.meta.json") or {}
+    cur = rj(CURRENT) or {}
+    run = rj(Path(cur.get("run_dir", "/nonexistent")) / "run.json") or {}
+    minutes = run.get("minutes") if cur.get("scenario") == sid else None
+    minutes = minutes or meta.get("minutes") or cfg()["minutes"]
+    return (f"You have just taken over as maintainer of {meta.get('library', 'this library')}, a small open-source "
+            f"{meta.get('language', '')} library. You have never seen the code. Four pull requests from outside "
+            f"contributors are open.\n\n"
+            f"Part 1. For each pull request, explain what problem it is solving and leave your review: comments, "
+            f"plus a decision to merge, request changes or close.\n"
+            f"Part 2. Pick one pull request and get it into mergeable shape yourself, committing to its branch.\n\n"
+            f"You have {minutes} minutes and can use Claude Code however you like. Talk through what you are doing "
+            f"as you go.")
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+def stop_pid(pid, sig=signal.SIGTERM, wait=8):
+    if not pid or not alive(pid):
+        return
+    try:
+        os.kill(int(pid), sig)
+    except Exception:
+        return
+    t0 = now()
+    while alive(pid) and now() - t0 < wait:
+        time.sleep(0.2)
+    if alive(pid):
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except Exception:
+            pass
+
+def detached(cmd, log):
+    f = open(log, "ab")
+    return subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True).pid
+
+def mic_list():
+    if sys.platform != "darwin" or not which("ffmpeg"):
+        return []
+    out = sh(["ffmpeg", "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""], timeout=20).stdout
+    audio = out.split("AVFoundation audio devices:")[-1] if "audio devices" in out else ""
+    return re.findall(r"\[(\d+)\]\s+(.+)", audio)
+
+def changed_from_original(repo, key):
+    if gout(repo, "rev-parse", "main") != key.get("main_sha"):
+        return True
+    if any(gout(repo, "rev-parse", p["branch"]) != p.get("head_sha") for p in key["prs"]):
+        return True
+    return bool(gout(repo, "status", "--porcelain")) or bool(responses(repo))
+
+def reset_repo(repo, key):
+    git(repo, "checkout", "-f", "main")
+    git(repo, "reset", "--hard", key["main_sha"])
+    git(repo, "clean", "-fd")
+    keep = {"main"} | {p["branch"] for p in key["prs"]}
+    for wt in re.findall(r"^worktree (.+)$", gout(repo, "worktree", "list", "--porcelain"), re.M)[1:]:
+        git(repo, "worktree", "remove", "--force", wt)
+    for b in gout(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").split():
+        if b not in keep:
+            git(repo, "branch", "-D", b)
+    for p in key["prs"]:
+        git(repo, "branch", "-f", p["branch"], p["head_sha"])
+    (repo / ".pulls" / "responses.jsonl").unlink(missing_ok=True)
+    write_pulls_docs(repo, key)
+
+def cmd_reset(a):
+    sid = resolve_id(a.id)
+    reset_repo(scenario_dir(sid), load_key(sid))
+    print(f"scenario {sid} restored to its original state")
+
+def cmd_start(a):
+    sid = resolve_id(a.id)
+    repo, key, c = scenario_dir(sid), load_key(sid), cfg()
+    cur = rj(CURRENT)
+    prev = rj(Path(cur["run_dir"]) / "run.json") if cur else None
+    if prev and not prev.get("ended_at"):
+        die(f"a run is already in progress (scenario {cur['scenario']}). Finish it with `prgym stop`.")
+    if changed_from_original(repo, key):
+        if a.reset:
+            reset_repo(repo, key)
+        elif not a.keep:
+            die(f"scenario {sid} has changes from an earlier attempt. Use `prgym start {sid} --reset` to restore it "
+                f"first, or --keep to continue on top of them.")
+    write_pulls_docs(repo, key)
+    minutes = a.minutes or (key.get("params") or {}).get("minutes") or c["minutes"]
+    run_dir = RUNS / sid / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True)
+    run = {"scenario": sid, "repo": str(repo), "minutes": minutes, "started_at": now(), "voice": False, "pids": {}}
+    if not a.no_voice:
+        if sys.platform != "darwin" or not which("ffmpeg"):
+            print("voice: ffmpeg with avfoundation not available here, so this run is not recorded. (`brew install ffmpeg`)")
+        else:
+            mic = str(a.mic if a.mic is not None else c["mic"])
+            names = dict(mic_list())
+            pid = detached(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "avfoundation", "-i", f":{mic}",
+                            "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-y", str(run_dir / "audio.wav")], run_dir / "ffmpeg.log")
+            run["audio_started_at"] = now()
+            time.sleep(2.0)
+            wav = run_dir / "audio.wav"
+            if alive(pid) and wav.exists() and wav.stat().st_size > 44:
+                run["voice"], run["pids"]["ffmpeg"] = True, pid
+                print(f"voice: recording from [{mic}] {names.get(mic, 'microphone')}. Wrong one? `prgym mics`, then --mic N.")
+            else:
+                print("voice: recording did not start. Give your terminal Microphone access in System Settings > "
+                      "Privacy & Security, check `prgym mics`, then restart. Continuing without voice.\n       "
+                      + clip((run_dir / "ffmpeg.log").read_text() if (run_dir / "ffmpeg.log").exists() else "", 300))
+    wj(run_dir / "run.json", run)
+    wj(CURRENT, {"scenario": sid, "run_dir": str(run_dir)})
+    first = a.port or c["port"]
+    port = None
+    for cand in range(first, first + 30):
+        with socket.socket() as sk:
+            if sk.connect_ex(("127.0.0.1", cand)) != 0:
+                port = cand
+                break
+    if port is None:
+        print(f"review site: no free port from {first} to {first + 29}, so the site was not started. Use `prgym serve --port N`.")
+    else:
+        run["pids"]["site"] = detached([sys.executable, str(SELF), "serve", sid, "--port", str(port)], run_dir / "site.log")
+        run["site"] = f"http://127.0.0.1:{port}"
+        for _ in range(30):
+            with socket.socket() as sk:
+                if sk.connect_ex(("127.0.0.1", port)) == 0:
+                    break
+            time.sleep(0.1)
+    if sys.platform == "darwin":
+        for secs, msg in ((minutes * 60 - 600, "10 minutes left"), (minutes * 60, "Time is up")):
+            if secs > 0:
+                run["pids"][f"notify{secs}"] = detached([sys.executable, str(SELF), "_notify", str(secs), msg], run_dir / "site.log")
+    wj(run_dir / "run.json", run)
+    if run.get("site") and not a.no_open and sys.platform == "darwin":
+        subprocess.run(["open", run["site"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    end = dt.datetime.fromtimestamp(run["started_at"] + minutes * 60).strftime("%H:%M")
+    print("\n" + brief_text(sid) + "\n")
+    print(f"Clock is running. Ends at {end}.")
+    print(f"  Pull requests:  {run.get('site', '(site not running)')}   or `prgym pr list` in the repo")
+    print(f"  Repository:     cd {repo} && claude")
+    print("                  (`claude --safe-mode` runs without your own plugins, skills and hooks, closer to a stock setup)")
+    print("  When finished:  prgym stop     then  prgym score")
+
+def cmd_notify(a):
+    time.sleep(a.seconds)
+    subprocess.run(["osascript", "-e", f'display notification "{a.message}" with title "prgym" sound name "Glass"'])
+
+def claude_projects():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+
+def collect_sessions(run, run_dir):
+    base, dest, found = claude_projects(), run_dir / "sessions", []
+    if not base.exists():
+        return found
+    repo, t0 = str(Path(run["repo"]).resolve()), run["started_at"] - 30
+    enc = re.sub(r"[^A-Za-z0-9]", "-", repo)
+    for f in base.glob("*/*.jsonl"):
+        try:
+            if f.stat().st_mtime < t0:
+                continue
+            mine = f.parent.name == enc
+            if not mine:
+                with open(f, errors="replace") as fh:
+                    head = "".join(fh.readline() for _ in range(60))
+                mine = any(c.startswith(repo) or c.startswith(str(WORK.resolve())) for c in re.findall(r'"cwd":\s*"([^"]+)"', head))
+            if not mine:
+                continue
+            dest.mkdir(exist_ok=True)
+            shutil.copy2(f, dest / f.name)
+            found.append(f.name)
+            for sub in (f.parent / f.stem / "subagents").glob("*.jsonl"):
+                shutil.copy2(sub, dest / f"{f.stem}.sub.{sub.name}")
+        except Exception as e:
+            print(f"warning: could not read {f}: {e}", file=sys.stderr)
+    return found
+
+def transcribe(run_dir):
+    wav, c = run_dir / "audio.wav", cfg()
+    if not wav.exists() or wav.stat().st_size < 2000:
+        return "no audio"
+    exe = which("whisper-cli") or which("whisper-cpp")
+    model = c.get("whisper_model") or os.environ.get("PRGYM_WHISPER_MODEL", "")
+    if not exe or not model or not Path(model).expanduser().exists():
+        return ("audio saved but not transcribed: set whisper_model in config.json and install whisper.cpp "
+                "(`brew install whisper-cpp`). Then run `prgym transcribe`.")
+    r = sh([exe, "-m", str(Path(model).expanduser()), "-f", str(wav), "-oj", "-of", str(run_dir / "narration"), "-l", "en", "-np"], timeout=1800)
+    return "ok" if (run_dir / "narration.json").exists() else "transcription failed: " + clip(r.stdout, 300)
+
+def voice_events(run, run_dir):
+    data = rj(run_dir / "narration.json") or {}
+    segs = []
+    for s in data.get("transcription") or []:
+        off = (s.get("offsets") or {})
+        txt = (s.get("text") or "").strip()
+        if not txt or re.fullmatch(r"[\[(].*[\])]", txt):
+            continue
+        segs.append([off.get("from", 0) / 1000.0, off.get("to", 0) / 1000.0, txt])
+    merged = []
+    for a, b, t in segs:
+        if merged and a - merged[-1][1] < 1.5 and len(merged[-1][2]) < 380:
+            merged[-1][1], merged[-1][2] = b, merged[-1][2] + " " + t
+        else:
+            merged.append([a, b, t])
+    t0 = run.get("audio_started_at", run["started_at"])
+    return [{"ts": t0 + a, "end": t0 + b, "kind": "VOICE", "text": t} for a, b, t in merged]
+
+def tool_summary(name, inp):
+    inp = inp or {}
+    if name == "Bash":
+        return clip(inp.get("command"), 300)
+    if name in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
+        return str(inp.get("file_path") or inp.get("notebook_path") or "")
+    if name in ("Grep", "Glob"):
+        return clip(f"{inp.get('pattern', '')} {inp.get('path', '')}", 160)
+    if name in ("Agent", "Task"):
+        return clip(f"[{inp.get('subagent_type', 'agent')}] {inp.get('description', '')}: {inp.get('prompt', '')}", 700)
+    if name == "Skill":
+        return str(inp.get("skill") or inp.get("command") or "")
+    return clip(json.dumps(inp), 200)
+
+def result_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+def session_events(path, sub=False):
+    ev, by_id = [], {}
+    for line in open(path, errors="replace"):
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        ts, msg, typ = parse_ts(o.get("timestamp")), o.get("message") or {}, o.get("type")
+        if ts is None or typ not in ("user", "assistant") or o.get("isMeta"):
+            continue
+        content = msg.get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else (content or [])
+        for b in blocks:
+            if not isinstance(b, dict):
+                continue
+            bt = b.get("type")
+            if typ == "user" and bt == "text":
+                t = b.get("text") or ""
+                cm = re.search(r"<command-name>\s*(/?[^<\s]+)\s*</command-name>", t)
+                if cm:
+                    args = re.search(r"<command-args>(.*?)</command-args>", t, re.S)
+                    ev.append({"ts": ts, "kind": "SLASH", "text": f"{cm.group(1)} {clip(args.group(1), 300) if args else ''}".strip()})
+                elif "[Request interrupted" in t:
+                    ev.append({"ts": ts, "kind": "INTERRUPT", "text": "you interrupted Claude"})
+                elif t.lstrip().startswith(("<local-command", "<system-reminder", "<bash-", "<task-notification", "Caveat:")) or not t.strip():
+                    continue
+                elif not sub:
+                    ev.append({"ts": ts, "kind": "PROMPT", "text": t.strip()[:4000]})
+            elif typ == "user" and bt == "tool_result":
+                e = by_id.get(b.get("tool_use_id"))
+                if e is not None:
+                    e["result"] = clip(result_text(b.get("content")), 260)
+                    e["error"] = bool(b.get("is_error"))
+            elif typ == "assistant" and bt == "text" and (b.get("text") or "").strip():
+                ev.append({"ts": ts, "kind": "CLAUDE", "text": clip(b["text"], 280 if sub else 650)})
+            elif typ == "assistant" and bt == "tool_use":
+                e = {"ts": ts, "kind": "TOOL", "tool": b.get("name"), "text": tool_summary(b.get("name"), b.get("input"))}
+                by_id[b.get("id")] = e
+                ev.append(e)
+    if sub:
+        ev = [e for e in ev if e["kind"] != "TOOL" or e.get("tool") in ("Bash", "Edit", "Write")]
+        for e in ev:
+            e["sub"] = True
+    return ev
+
+TEST_HINT = re.compile(r"\b(pytest|unittest|node --test|npm (run )?test|go test|cargo test|rake|minitest|ruby -I|rspec)\b")
+
+def build_timeline(run, run_dir, key):
+    repo, t0 = Path(run["repo"]), run["started_at"]
+    ev = voice_events(run, run_dir)
+    for f in sorted((run_dir / "sessions").glob("*.jsonl")) if (run_dir / "sessions").exists() else []:
+        ev += session_events(f, sub=".sub." in f.name)
+    for r in rj(run_dir / "responses.json", []):
+        where = f" at {r['path']}:{r['line']}" if r.get("path") else ""
+        label = f"REVIEW #{r['pr']} {r['decision']}" if r["kind"] == "review" else f"COMMENT #{r['pr']}{where}"
+        ev.append({"ts": r["ts"], "kind": "POSTED", "text": f"{label} ({r.get('via')}): {r['body']}"})
+    for p in key["prs"]:
+        for line in gout(repo, "log", "--format=%ct\t%h\t%an\t%s", f"{p['head_sha']}..{p['branch']}").splitlines():
+            ct, h, an, s = (line.split("\t") + [""] * 4)[:4]
+            ev.append({"ts": float(ct), "kind": "COMMIT", "text": f"on {p['branch']} ({h}, {an}): {s}"})
+    ev.sort(key=lambda e: e["ts"])
+    lines = [f"# Timeline, scenario {run['scenario']}", f"Started {iso(t0)}; limit {run['minutes']} min; ended {iso(run.get('ended_at', now()))}.",
+             "Times are minutes:seconds from the start. VOICE is the candidate speaking; PROMPT is what they typed to Claude Code; "
+             "SLASH a slash command; CLAUDE is the agent's reply (clipped); TOOL an agent action (clipped); sub: marks a subagent; "
+             "POSTED is a comment or review the candidate published; COMMIT is a commit on a PR branch.", ""]
+    for e in ev:
+        tag = ("sub:" if e.get("sub") else "") + e["kind"] + (f" {e['tool']}" if e.get("tool") else "")
+        res = f"  => {'ERROR ' if e.get('error') else ''}{e['result']}" if e.get("result") else ""
+        lines.append(f"[{mmss(e['ts'] - t0)}] {tag}: {e['text']}{res}")
+    text = "\n".join(lines)
+    if len(text) > 260_000:
+        text = "\n".join(l for l in lines if not re.match(r"\[[-\d:]+\] sub:", l))[:260_000] + "\n[timeline clipped]"
+    (run_dir / "timeline.md").write_text(text)
+    main = [e for e in ev if not e.get("sub")]
+    prompts = [e for e in main if e["kind"] == "PROMPT"]
+    bash = [e for e in ev if e.get("tool") == "Bash"]
+    voice = [e for e in ev if e["kind"] == "VOICE"]
+    words = sum(len(e["text"].split()) for e in voice)
+    gaps, last = [], t0
+    for e in voice:
+        gaps.append(e["ts"] - last)
+        last = e.get("end", e["ts"])
+    dur = run.get("ended_at", now()) - t0
+    reviews = [r for r in rj(run_dir / "responses.json", []) if r["kind"] == "review"]
+    first = lambda xs: mmss(xs[0]["ts"] - t0) if xs else None
+    stats = {
+        "duration": mmss(dur), "limit_minutes": run["minutes"], "over_by": mmss(max(0, dur - run["minutes"] * 60)),
+        "prompts": len(prompts), "median_prompt_words": sorted(len(p["text"].split()) for p in prompts)[len(prompts) // 2] if prompts else 0,
+        "first_prompt_at": first(prompts), "slash_commands": [e["text"] for e in main if e["kind"] == "SLASH"],
+        "interrupts": sum(1 for e in main if e["kind"] == "INTERRUPT"),
+        "subagents_launched": sum(1 for e in main if e.get("tool") in ("Agent", "Task")),
+        "test_runs": sum(1 for e in bash if TEST_HINT.search(e["text"])),
+        "first_test_run_at": first([e for e in bash if TEST_HINT.search(e["text"])]),
+        "branch_checkouts": sum(1 for e in bash if re.search(r"git (checkout|switch|worktree add)|pr checkout", e["text"])),
+        "comments_posted": {str(p["number"]): sum(1 for r in rj(run_dir / "responses.json", []) if r["pr"] == p["number"] and r["kind"] == "comment") for p in key["prs"]},
+        "decisions": {str(r["pr"]): {"decision": r["decision"], "at": mmss(r["ts"] - t0)} for r in reviews},
+        "first_review_posted_at": first(reviews), "first_commit_at": first([e for e in ev if e["kind"] == "COMMIT"]),
+        "voice": {"recorded": bool(voice), "words": words, "words_per_minute": round(words / max(dur / 60, 1), 1),
+                  "longest_silence": mmss(max(gaps + [dur - (last - t0)]) if voice else 0)},
+        "sessions": len([f for f in (run_dir / "sessions").glob("*.jsonl") if ".sub." not in f.name]) if (run_dir / "sessions").exists() else 0,
+    }
+    wj(run_dir / "stats.json", stats)
+    return stats
+
+def run_checks(run, run_dir, key):
+    repo, lib, out = Path(run["repo"]), key["library"], {"prs": {}}
+    cur_branch = gout(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    dirty = gout(repo, "status", "--porcelain")
+    (run_dir / "diffs").mkdir(exist_ok=True)
+    if dirty:
+        (run_dir / "diffs" / "uncommitted.patch").write_text(f"# on branch {cur_branch}\n{dirty}\n\n" + git(repo, "diff", "HEAD").stdout)
+    out["uncommitted_on"] = cur_branch if dirty else None
+    out["main_moved"] = gout(repo, "rev-parse", "main") != key["main_sha"]
+    for p in key["prs"]:
+        n, br = p["number"], p["branch"]
+        head = gout(repo, "rev-parse", br)
+        dirty_here = bool(dirty) and cur_branch == br and bool(git(repo, "diff", "HEAD").stdout.strip() or gout(repo, "ls-files", "--others", "--exclude-standard"))
+        changed = head != p["head_sha"]
+        merged = bool(head) and git(repo, "merge-base", "--is-ancestor", head, "main").returncode == 0 and out["main_moved"]
+        info = {"changed": changed, "uncommitted_work": dirty_here, "merged_into_main": merged,
+                "new_commits": gout(repo, "log", "--format=%h %an: %s", f"{p['head_sha']}..{br}").splitlines()}
+        if changed:
+            (run_dir / "diffs" / f"pr-{n}.patch").write_text(git(repo, "diff", p["head_sha"], br).stdout)
+            info["diffstat"] = gout(repo, "diff", "--shortstat", p["head_sha"], br)
+        if changed or dirty_here:
+            try:
+                with Worktree(repo, br) as wt:
+                    if dirty_here:
+                        patch = git(repo, "diff", "HEAD").stdout
+                        if patch.strip():
+                            sh(["git", "-C", str(wt), "apply", "--whitespace=nowarn"], inp=patch)
+                        for f in gout(repo, "ls-files", "--others", "--exclude-standard").splitlines():
+                            (wt / f).parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(repo / f, wt / f)
+                    r = run_in(wt, lib["test_command"])
+                    info["suite"] = {"pass": r.returncode == 0, "tail": r.stdout[-600:]}
+                    at = (p.get("fixup") or {}).get("acceptance_test")
+                    if at:
+                        (wt / at["path"]).parent.mkdir(parents=True, exist_ok=True)
+                        (wt / at["path"]).write_text(at["content"])
+                        r = run_in(wt, at["command"])
+                        info["acceptance"] = {"pass": r.returncode == 0, "tail": r.stdout[-600:]}
+            except Exception as e:
+                info["error"] = str(e)
+        out["prs"][str(n)] = info
+    wj(run_dir / "checks.json", out)
+    return out
+
+def current_run(arg=None, need_open=False):
+    if arg:
+        p = Path(arg)
+        if not p.exists():
+            hits = sorted(RUNS.glob(f"*/{arg}*")) or sorted(RUNS.glob(f"{arg.zfill(3)}/*"))
+            p = hits[-1] if hits else p
+        if not (p / "run.json").exists():
+            die(f"run not found: {arg}")
+        return p
+    cur = rj(CURRENT)
+    if not cur:
+        die("no run yet. `prgym start` begins one.")
+    return Path(cur["run_dir"])
+
+def cmd_stop(a):
+    run_dir = current_run()
+    run = rj(run_dir / "run.json")
+    if run.get("ended_at") and not a.again:
+        die("the last run is already stopped. `prgym score` scores it; `prgym stop --again` re-collects it.")
+    if not run.get("ended_at"):
+        run["ended_at"] = now()
+    stop_pid(run["pids"].get("ffmpeg"), signal.SIGINT, wait=12)
+    for k, pid in run["pids"].items():
+        if k != "ffmpeg":
+            stop_pid(pid, wait=3)
+    wj(run_dir / "run.json", run)
+    if a.discard:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        CURRENT.unlink(missing_ok=True)
+        print("run discarded")
+        return
+    key, repo = load_key(run["scenario"]), Path(run["repo"])
+    print(f"Stopped at {mmss(run['ended_at'] - run['started_at'])} of {run['minutes']}:00. Collecting the run...")
+    wj(run_dir / "responses.json", responses(repo))
+    notes = run_dir / "notes"
+    notes.mkdir(exist_ok=True)
+    for f in gout(repo, "ls-files", "--others", "--exclude-standard").splitlines() + gout(repo, "diff", "--name-only", "HEAD").splitlines():
+        src = repo / f
+        if src.suffix.lower() in (".md", ".txt", ".html") and src.is_file() and src.stat().st_size < 400_000:
+            dst = notes / f.replace("/", "__")
+            shutil.copy2(src, dst)
+    sessions = collect_sessions(run, run_dir)
+    print(f"  Claude Code sessions: {len(sessions)}" + ("" if sessions else "  (none found: did you run `claude` inside the scenario repo?)"))
+    if run.get("voice") or (run_dir / "audio.wav").exists():
+        print("  transcribing narration...", end="", flush=True)
+        print(" " + transcribe(run_dir))
+    checks = run_checks(run, run_dir, key)
+    stats = build_timeline(run, run_dir, key)
+    touched = [n for n, i in checks["prs"].items() if i["changed"] or i["uncommitted_work"]]
+    print(f"  prompts: {stats['prompts']}, reviews posted: {len(stats['decisions'])}/4, PR branches you changed: {', '.join('#' + n for n in touched) or 'none'}")
+    print(f"  narration: {stats['voice']['words']} words" if stats["voice"]["recorded"] else "  narration: none")
+    print(f"\nSaved to {run_dir}\nNext: prgym score")
+    if a.score:
+        cmd_score(argparse.Namespace(run=None, no_open=False))
+
+def cmd_transcribe(a):
+    run_dir = current_run(a.run)
+    run = rj(run_dir / "run.json")
+    print(transcribe(run_dir))
+    build_timeline(run, run_dir, load_key(run["scenario"]))
+
+# ------------------------------------------------------------------ score
+
+DIMS = [("orientation", "Orientation and setup", 10), ("triage", "Triage accuracy", 20),
+        ("verification", "Verification and evidence", 20), ("directing", "Directing Claude", 15),
+        ("fixup", "Fix-up quality", 15), ("communication", "Maintainer communication", 10),
+        ("narration", "Narration and time", 10)]
+
+def band(x):
+    return "strong" if x >= 80 else "solid" if x >= 65 else "borderline" if x >= 50 else "not yet"
+
+def validate_score(s):
+    errs = []
+    if not isinstance(s, dict):
+        return ["score.json is not an object"]
+    dims = {d.get("id"): d for d in s.get("dimensions") or [] if isinstance(d, dict)}
+    for did, _, _ in DIMS:
+        d = dims.get(did)
+        if not d:
+            errs.append(f"dimensions is missing id {did!r}")
+        elif d.get("score") is not None and not (isinstance(d["score"], (int, float)) and 0 <= d["score"] <= 4):
+            errs.append(f"dimension {did}: score must be a number 0..4 or null")
+        elif not d.get("why"):
+            errs.append(f"dimension {did}: why is required")
+    if len(s.get("prs") or []) != 4:
+        errs.append("prs must have 4 entries")
+    for k in ("headline", "top_changes", "moments"):
+        if not s.get(k):
+            errs.append(f"{k} is required")
+    return errs
+
+def cmd_score(a):
+    run_dir = current_run(a.run)
+    run = rj(run_dir / "run.json")
+    if not run.get("ended_at"):
+        die("the run is still going. `prgym stop` first.")
+    sid = run["scenario"]
+    key, repo = load_key(sid), Path(run["repo"])
+    if not (run_dir / "timeline.md").exists():
+        run_checks(run, run_dir, key)
+        build_timeline(run, run_dir, key)
+    packet = run_dir / "packet"
+    shutil.rmtree(packet, ignore_errors=True)
+    packet.mkdir()
+    wj(packet / "key.json", {k: v for k, v in key.items() if k != "pulls"})
+    for name in ("timeline.md", "stats.json", "checks.json", "responses.json"):
+        if (run_dir / name).exists():
+            shutil.copy2(run_dir / name, packet / name)
+    for d in ("notes", "diffs"):
+        if (run_dir / d).exists():
+            shutil.copytree(run_dir / d, packet / d)
+    (packet / "pulls").mkdir()
+    for m in load_pulls(repo):
+        (packet / "pulls" / f"{m['number']}.md").write_text(render_pr_text(repo, m) + "\n--- diff as submitted\n"
+            + git(repo, "diff", "--no-color", f"{key['main_sha']}...{[p for p in key['prs'] if p['number'] == m['number']][0]['head_sha']}").stdout)
+    shutil.copy2(PROMPTS / "score.md", packet / "SCORE.md")
+    (run_dir / "score.json").unlink(missing_ok=True)
+    session = str(uuid.uuid4())
+    log = run_dir / "score.log"
+    run_claude("Read packet/SCORE.md and follow it exactly. Write the result to score.json in the current directory. "
+               "Your final message must be only DONE.", run_dir, "Read,Write,Edit,Glob,Grep", "Scoring", log, session=session, timeout=1500)
+    score = rj(run_dir / "score.json")
+    errs = validate_score(score)
+    if errs:
+        run_claude("score.json is missing or invalid:\n- " + "\n- ".join(errs) + "\nFix it so it matches the schema in packet/SCORE.md.",
+                   run_dir, "Read,Write,Edit,Glob,Grep", "Fixing score file", log, resume=session, timeout=900)
+        score = rj(run_dir / "score.json")
+        errs = validate_score(score)
+        if errs:
+            die("scoring did not produce a valid score.json. See " + str(log))
+    dims = {d["id"]: d for d in score["dimensions"]}
+    tot = wsum = 0
+    for did, name, w in DIMS:
+        d = dims[did]
+        d["name"], d["weight"] = name, w
+        if d.get("score") is not None:
+            tot += d["score"] / 4 * w
+            wsum += w
+    score["dimensions"] = [dims[d[0]] for d in DIMS]
+    score["overall"] = round(tot / wsum * 100) if wsum else 0
+    score["band"] = band(score["overall"])
+    wj(run_dir / "score.json", score)
+    hist = rj(RUNS / "history.json", [])
+    hist = [h for h in hist if h.get("run") != run_dir.name]
+    hist.append({"run": run_dir.name, "scenario": sid, "date": iso(run["started_at"]), "overall": score["overall"],
+                 "library": key["library"]["name"], "language": key["language"],
+                 "difficulty": (key.get("params") or {}).get("difficulty"),
+                 "dims": {d["id"]: d.get("score") for d in score["dimensions"]}})
+    wj(RUNS / "history.json", hist)
+    report = run_dir / "report.html"
+    report.write_text(render_report(score, rj(run_dir / "stats.json", {}), rj(run_dir / "checks.json", {}), key, hist, run))
+    print(f"\n{score['overall']}/100 ({score['band']}): {score.get('headline', '')}")
+    for d in score["dimensions"]:
+        sc = "n/a" if d.get("score") is None else f"{d['score']}/4"
+        print(f"  {d['name']:<28} {sc}")
+    print("\nChange first:")
+    for t in score.get("top_changes", [])[:3]:
+        print(f"  - {t}")
+    print(f"\nFull feedback: {report}")
+    if not getattr(a, "no_open", False) and sys.platform == "darwin":
+        subprocess.run(["open", str(report)])
+
+def render_report(score, stats, checks, key, hist, run):
+    tpl = (ROOT / "report.html.tpl").read_text()
+    data = {"score": score, "stats": stats, "checks": checks, "history": hist,
+            "meta": {"library": key["library"]["name"], "language": key["language"], "scenario": run["scenario"],
+                     "date": iso(run["started_at"]), "summary": key["library"].get("summary", "")},
+            "key": {"prs": [{k: p.get(k) for k in ("number", "title", "archetype", "ideal_decision", "claimed_problem",
+                                                    "actual_effect", "strong_review_says", "ai_first_pass_would_say", "issues", "red_herrings")}
+                            for p in key["prs"]], "best_fixup_pr": key.get("best_fixup_pr"),
+                    "fixup_rationale": key.get("fixup_rationale"), "orientation_facts": key.get("orientation_facts")}}
+    return tpl.replace("__DATA__", json.dumps(data).replace("</", "<\\/"))
+
+# ------------------------------------------------------------------ misc commands
+
+def cmd_list(a):
+    hist = rj(RUNS / "history.json", [])
+    ids = all_ids()
+    if not ids:
+        print("no scenarios yet. Run `prgym new`.")
+        return
+    for sid in ids:
+        m = rj(KEYS / f"{sid}.meta.json") or {}
+        runs = [h for h in hist if h["scenario"] == sid]
+        tail = f"best {max(h['overall'] for h in runs)}/100 over {len(runs)} run(s)" if runs else "not attempted"
+        state = "" if scenario_dir(sid) and m else "  (incomplete)"
+        print(f"{sid}  {m.get('library', '?'):<18} {m.get('language', '?'):<11} difficulty {m.get('difficulty', '?')}  {tail}{state}")
+
+def cmd_history(a):
+    hist = rj(RUNS / "history.json", [])
+    if not hist:
+        print("no scored runs yet")
+        return
+    print(f"{'date':<17}{'scn':<5}{'lvl':<4}{'score':<7}" + "".join(f"{d[0][:6]:<8}" for d in DIMS))
+    for h in hist:
+        print(f"{h['date'][:16]:<17}{h['scenario']:<5}{str(h.get('difficulty', '')):<4}{h['overall']:<7}"
+              + "".join(f"{'-' if h['dims'].get(d[0]) is None else h['dims'][d[0]]:<8}" for d in DIMS))
+
+def cmd_reveal(a):
+    sid = resolve_id(a.id)
+    if not a.yes:
+        die(f"this prints the answer key for scenario {sid} and spoils it. Add --yes if you mean it.")
+    key = load_key(sid)
+    print(json.dumps({k: v for k, v in key.items() if k != "pulls"}, indent=2))
+
+def cmd_rm(a):
+    sid = resolve_id(a.id) if scenario_dir(a.id.zfill(3)) else a.id.zfill(3)
+    d = scenario_dir(sid)
+    if d:
+        shutil.rmtree(d, ignore_errors=True)
+    for p in KEYS.glob(f"{sid}.*"):
+        shutil.rmtree(p) if p.is_dir() else p.unlink()
+    print(f"scenario {sid} removed (its past runs are kept)")
+
+def cmd_mics(a):
+    mics = mic_list()
+    if not mics:
+        print("no microphones found via ffmpeg/avfoundation (macOS only)")
+    for i, n in mics:
+        print(f"[{i}] {n}" + ("   <- default" if str(cfg()["mic"]) == i else ""))
+
+def cmd_catalog(a):
+    print("Kinds of pull request a scenario can contain. Each scenario draws four.\n")
+    for k, v in ARCHETYPES.items():
+        print(f"{k}  (difficulty {v['lvl']}+, usually: {v['decision'].replace('_', ' ')})\n    {v['brief']}\n")
+
+def cmd_status(a):
+    cur = rj(CURRENT)
+    run = rj(Path(cur["run_dir"]) / "run.json") if cur else None
+    if not run or run.get("ended_at"):
+        print("no run in progress")
+        return
+    el = now() - run["started_at"]
+    print(f"scenario {run['scenario']}: {mmss(el)} elapsed, {mmss(run['minutes'] * 60 - el)} left; voice {'on' if run.get('voice') else 'off'}; {run.get('site', '')}")
+
+def cmd_doctor(a):
+    c = cfg()
+    def row(ok, what, fix=""):
+        print(("ok    " if ok else "MISSING ") + what + (f"   -> {fix}" if fix and not ok else ""))
+    v = claude_version()
+    row(bool(v), f"Claude Code {'.'.join(map(str, v)) if v else ''}", "install Claude Code")
+    row(bool(which("git")), "git")
+    langs = available_langs()
+    row(bool(langs), "scenario languages: " + (", ".join(sorted(langs)) or "none"), "need at least one of python3, node, ruby, go, cargo")
+    row(sys.platform == "darwin" and bool(which("ffmpeg")), "ffmpeg (voice recording)", "brew install ffmpeg")
+    exe = which("whisper-cli") or which("whisper-cpp")
+    row(bool(exe), "whisper.cpp (transcription)", "brew install whisper-cpp")
+    model = c.get("whisper_model") or ""
+    row(bool(model) and Path(model).expanduser().exists(), f"whisper model {model or '(not set)'}", "set whisper_model in config.json to a ggml-*.bin file")
+    for i, n in mic_list():
+        print(f"      mic [{i}] {n}" + ("   <- default" if str(c["mic"]) == i else ""))
+
+# ------------------------------------------------------------------ cli
+
+def main():
+    ap = argparse.ArgumentParser(prog="prgym", description="Practice the 'new maintainer reviews outside PRs' interview round.")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    p = sp.add_parser("new", help="generate a new scenario (hidden from you while it builds)")
+    p.add_argument("--lang", default="any", choices=["any", *TOOLCHAINS])
+    p.add_argument("--difficulty", type=int, default=2, choices=[1, 2, 3])
+    p.add_argument("--topics", default="ai", choices=["ai", "general"],
+                   help="ai: LLM APIs, agent loops, tools and their failure modes (default); general: any small library")
+    p.add_argument("--minutes", type=int, default=cfg()["minutes"])
+    p.add_argument("--seed", type=int)
+    p.add_argument("--timeout", type=int, default=4500, help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_new)
+    p = sp.add_parser("start", help="start the clock, the voice recording and the review site")
+    p.add_argument("id", nargs="?")
+    p.add_argument("--minutes", type=int)
+    p.add_argument("--no-voice", action="store_true")
+    p.add_argument("--mic")
+    p.add_argument("--port", type=int)
+    p.add_argument("--no-open", action="store_true")
+    p.add_argument("--reset", action="store_true", help="restore the scenario to its original state first")
+    p.add_argument("--keep", action="store_true", help="continue on top of an earlier attempt")
+    p.set_defaults(fn=cmd_start)
+    p = sp.add_parser("stop", help="stop the run and collect session, narration and repo state")
+    p.add_argument("--score", action="store_true")
+    p.add_argument("--discard", action="store_true")
+    p.add_argument("--again", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_stop)
+    p = sp.add_parser("score", help="score the last run and open the feedback report")
+    p.add_argument("run", nargs="?")
+    p.add_argument("--no-open", action="store_true")
+    p.set_defaults(fn=cmd_score)
+    p = sp.add_parser("status", help="time left in the current run")
+    p.set_defaults(fn=cmd_status)
+    p = sp.add_parser("list", help="scenarios and best scores")
+    p.set_defaults(fn=cmd_list)
+    p = sp.add_parser("history", help="scores over time")
+    p.set_defaults(fn=cmd_history)
+    p = sp.add_parser("pr", help="pull-request commands inside a scenario repo (mirrors `gh pr`)")
+    p.add_argument("action", choices=["list", "view", "diff", "checkout", "comment", "review"])
+    p.add_argument("number", nargs="?", type=int)
+    p.add_argument("--body", "-b")
+    p.add_argument("--path")
+    p.add_argument("--line", type=int)
+    p.add_argument("--approve", action="store_true")
+    p.add_argument("--request-changes", action="store_true")
+    p.add_argument("--close", action="store_true")
+    p.set_defaults(fn=cmd_pr)
+    p = sp.add_parser("serve", help="run the local review site by hand")
+    p.add_argument("id", nargs="?")
+    p.add_argument("--port", type=int, default=cfg()["port"])
+    p.set_defaults(fn=cmd_serve)
+    p = sp.add_parser("reset", help="restore a scenario to its original state")
+    p.add_argument("id", nargs="?")
+    p.set_defaults(fn=cmd_reset)
+    p = sp.add_parser("reveal", help="print a scenario's answer key (spoilers)")
+    p.add_argument("id", nargs="?")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(fn=cmd_reveal)
+    p = sp.add_parser("rm", help="delete a scenario")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_rm)
+    p = sp.add_parser("transcribe", help="(re)transcribe a run's audio")
+    p.add_argument("run", nargs="?")
+    p.set_defaults(fn=cmd_transcribe)
+    for name, fn, hlp in (("mics", cmd_mics, "list microphones"), ("catalog", cmd_catalog, "the kinds of PR a scenario can contain"),
+                          ("doctor", cmd_doctor, "check that everything needed is installed")):
+        sp.add_parser(name, help=hlp).set_defaults(fn=fn)
+    p = sp.add_parser("verify", help=argparse.SUPPRESS)
+    p.add_argument("id", nargs="?")
+    p.set_defaults(fn=cmd_verify)
+    p = sp.add_parser("_notify", help=argparse.SUPPRESS)
+    p.add_argument("seconds", type=int)
+    p.add_argument("message")
+    p.set_defaults(fn=cmd_notify)
+    a = ap.parse_args()
+    if a.cmd == "pr" and a.action != "list" and a.number is None:
+        die(f"`prgym pr {a.action}` needs a PR number")
+    a.fn(a)
+
+if __name__ == "__main__":
+    main()
